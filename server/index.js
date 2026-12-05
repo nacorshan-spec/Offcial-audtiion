@@ -7,6 +7,8 @@ import { getAdminClient } from './lib/supabase.js'
 import { startScheduler } from './lib/schedule.js'
 import publicRoutes from './routes/public.js'
 import adminRoutes from './routes/admin.js'
+import setupRoutes from './routes/setup.js'
+import { ensureAdminAccount } from './lib/admin-account.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const distDir = path.join(__dirname, '..', 'dist')
@@ -18,6 +20,7 @@ app.use(express.json({ limit: '2mb' }))
 
 app.get('/api/ready', (req, res) => res.json({ ok: true }))
 app.use('/api/admin', adminRoutes)
+app.use('/api', setupRoutes)
 app.use('/api', publicRoutes)
 
 // Static build output, then SPA fallback so /updates/... and /admin/... deep links work.
@@ -67,6 +70,21 @@ startScheduler({
   intervalMs: 60_000,
   log: (message) => console.log(`[scheduler] ${message}`)
 })
+
+// Idempotent: creates the single authorized administrator account if it does not
+// exist yet and guarantees its admin role. Never creates a duplicate and never
+// sets or logs a password.
+if (isConfigured()) {
+  ensureAdminAccount()
+    .then((result) => {
+      if (result.error) console.warn(`[admin] ${result.error}`)
+      else
+        console.log(
+          `[admin] ${result.email} exists=${result.exists} created=${result.created} role=${result.profileRole}`
+        )
+    })
+    .catch((error) => console.warn(`[admin] ${error.message}`))
+}
 
 const shutdown = () => server.close(() => process.exit(0))
 process.on('SIGTERM', shutdown)
