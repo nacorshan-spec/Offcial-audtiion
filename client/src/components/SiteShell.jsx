@@ -47,7 +47,7 @@ export function SiteShell({ site = 'official', children }) {
 
   const wordmark = (
     <>
-      <span className="wordmark__mark">{isOfficial ? 'K' : 'K—'}</span>
+      <span className="wordmark__mark">{isOfficial ? 'K' : 'K—'}</span>{' '}
       <span className="wordmark__name">{isOfficial ? 'Official' : 'Updates'}</span>
     </>
   )
