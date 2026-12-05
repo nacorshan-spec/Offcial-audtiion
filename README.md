@@ -3,13 +3,34 @@
 Two connected official websites served from **one** codebase, **one** Supabase database and
 **one** Supabase Storage system.
 
-| Website | Route | Purpose |
-| --- | --- | --- |
-| **K Official** | `/` | Main K Entertainment company website |
-| **K— Updates** | `/updates` | Official announcements, news, releases and updates |
-| **Admin** | `/admin` | Unified dashboard for both websites |
+| Website | Public domain | In-app view | Purpose |
+| --- | --- | --- | --- |
+| **K Official** | `https://k-entertainment.base44.app` | `/` | Main K Entertainment company website |
+| **K— Updates** | `https://ke-pulse-hub.base44.app` | `/updates` | Official announcements, news, releases and updates |
+| **Admin** | — | `/admin` | Unified dashboard for both websites |
 
 There is no audition, contestant, voting, ranking, elimination or judging feature in this project.
+
+### How the two separate domains connect
+
+The two public domains are **separate websites**, not two routes of one site. They are joined by a
+shared backend, not by shared URLs:
+
+1. **One Supabase project is the integration layer.** `https://nlfzqowahwlmczjhumjm.supabase.co`
+   holds every table and every storage bucket. Both websites read the same rows and the same files.
+2. **Content is written once.** The admin dashboard writes an announcement to the database, and
+   whichever site queries that table renders it. Nothing is copied between sites.
+3. **Scheduled publishing runs on the server.** A worker promotes rows whose `scheduled_at` has
+   passed, so publication does not depend on a visitor loading either site.
+4. **Each site links to the other's real domain.** K Official links to
+   `https://ke-pulse-hub.base44.app`; K— Updates links to `https://k-entertainment.base44.app`.
+   These are absolute external URLs, never internal routes.
+
+Important: this codebase does **not** host the `base44.app` domains. Those two sites are hosted by
+Base44. This application serves both sites' views and the admin dashboard; the shared Supabase
+project is what makes published content appear on both. For the Base44-hosted domains to render
+content written here, those Base44 apps must be pointed at the same Supabase project, or the domains
+must be pointed at a host running this application (custom domains require the Starter or Pro plan).
 
 ---
 
@@ -32,8 +53,11 @@ The server also accepts the aliases `SUPABASE_PUBLISHABLE_KEY`, `SUPABASE_SECRET
 `SUPABASE_SERVICE_KEY`, and reports which key *type* it loaded (`sb_publishable`, `sb_secret`, `jwt`)
 without ever printing a key value.
 
-Optional: `K_OFFICIAL_URL` and `K_UPDATES_URL` if you ever want the cross-site links to point at a
-separate domain. By default they point at `/` and `/updates` of this deployment, so no link is broken.
+Optional: `K_OFFICIAL_URL` and `K_UPDATES_URL` override the cross-site links. They default to the
+two real public domains above (`https://k-entertainment.base44.app` and
+`https://ke-pulse-hub.base44.app`), so the links are correct without any configuration.
+`EXPECTED_SUPABASE_PROJECT` defaults to `nlfzqowahwlmczjhumjm`; `/api/setup/status` reports whether
+`SUPABASE_URL` points at that project so a second, unintended database is detectable.
 
 ### b. Run the schema once
 
