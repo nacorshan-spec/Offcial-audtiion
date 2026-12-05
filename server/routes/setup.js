@@ -135,7 +135,9 @@ router.post('/auth/password-reset', async (req, res) => {
 router.post('/admin/selftest', requireAdmin, async (req, res, next) => {
   try {
     const report = await runSelfTest()
-    res.status(report.ok ? 200 : 500).json(report)
+    // Always 200: the report itself carries pass/fail per step so the dashboard
+    // can show exactly which integration failed.
+    res.json(report)
   } catch (error) {
     next(error)
   }

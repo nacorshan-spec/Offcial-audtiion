@@ -59,6 +59,110 @@ export function SetupNotice({ config }) {
   )
 }
 
+export function ConnectionPanel({ token }) {
+  const [diag, setDiag] = useState(null)
+  const [error, setError] = useState(null)
+  const [busy, setBusy] = useState(false)
+  const [report, setReport] = useState(null)
+
+  const load = useCallback(() => {
+    adminRequest(token, '/api/admin/diagnostics')
+      .then((payload) => {
+        setDiag(payload)
+        setError(null)
+      })
+      .catch((loadError) => setError(loadError.message))
+  }, [token])
+
+  useEffect(() => {
+    load()
+  }, [load])
+
+  const runTest = async () => {
+    setBusy(true)
+    setError(null)
+    try {
+      const result = await adminRequest(token, '/api/admin/selftest', { method: 'POST' })
+      setReport(result)
+    } catch (testError) {
+      setError(testError.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="ad-card">
+      <h2 className="ad-card__title">Supabase connection</h2>
+      {error ? <p className="ad-error">{error}</p> : null}
+      {diag ? (
+        <ul className="ad-list ad-list--tight">
+          <li>
+            <span>Project</span>
+            <span className="ad-list__meta">{diag.supabaseUrl || 'not configured'}</span>
+          </li>
+          <li>
+            <span>Keys loaded</span>
+            <span className="ad-list__meta">
+              public {diag.keys?.publicKeyType || 'missing'} · secret {diag.keys?.secretKeyType || 'missing'}
+            </span>
+          </li>
+          <li>
+            <span>Schema</span>
+            <span className="ad-list__meta">
+              {diag.schema?.applied
+                ? 'applied'
+                : `missing ${diag.schema?.missingTables?.length || 0} table(s)`}
+            </span>
+          </li>
+          <li>
+            <span>Storage buckets</span>
+            <span className="ad-list__meta">
+              {diag.buckets?.missing?.length
+                ? `missing ${diag.buckets.missing.length}`
+                : `${diag.buckets?.present?.length || 0} ready`}
+            </span>
+          </li>
+          <li>
+            <span>Administrator</span>
+            <span className="ad-list__meta">
+              {diag.admin?.email} · {diag.admin?.exists ? 'account exists' : 'account missing'} ·{' '}
+              {diag.admin?.role || 'no admin role'}
+            </span>
+          </li>
+        </ul>
+      ) : (
+        <p className="ad-hint">Checking the shared Supabase project…</p>
+      )}
+      <div className="ad-row">
+        <button type="button" className="ad-btn" onClick={load}>
+          Refresh status
+        </button>
+        <button type="button" className="ad-btn ad-btn--solid" onClick={runTest} disabled={busy}>
+          {busy ? 'Testing…' : 'Run integration test'}
+        </button>
+      </div>
+      {report ? (
+        <ul className="ad-list ad-list--tight">
+          {report.steps.map((entry) => (
+            <li key={entry.name}>
+              <span>
+                {entry.ok ? '✓' : '✗'} {entry.name}
+              </span>
+              <span className="ad-list__meta">{entry.detail}</span>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="ad-hint">
+          The integration test writes temporary rows and one test image, checks both websites, the
+          scheduled worker and admin protection, then removes everything it created.
+        </p>
+      )}
+    </div>
+  )
+}
+
 export function OverviewPanel({ token }) {
   const [data, setData] = useState(null)
   const [error, setError] = useState(null)
@@ -105,6 +209,8 @@ export function OverviewPanel({ token }) {
 
       {data ? (
         <>
+          <ConnectionPanel token={token} />
+
           <div className="ad-tiles">
             {tiles.map((tile) => (
               <div key={tile.label} className="ad-tile">
