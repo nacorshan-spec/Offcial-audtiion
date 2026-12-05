@@ -35,13 +35,14 @@ function originOf(req) {
 async function schemaState() {
   const db = getAdminClient()
   if (!db) return { checked: false, applied: false, missingTables: TABLES }
-  // Probed concurrently: 17 sequential round-trips exceeded the probe deadline and
-  // reported "not checked", which looked like missing tables even when they existed.
+  // Probed concurrently with a real (limit 1) row request: the previous
+  // `head: true` count returned no error for absent tables, so the status screen
+  // reported "applied" while admin bootstrap still hit PGRST205 (table not found).
   const results = await Promise.all(
     TABLES.map(async (table) => {
       try {
-        const { error } = await db.from(table).select('id', { count: 'exact', head: true })
-        return error ? table : null
+        const { error, status } = await db.from(table).select('id').limit(1)
+        return error || (typeof status === 'number' && status >= 400) ? table : null
       } catch {
         return table
       }
