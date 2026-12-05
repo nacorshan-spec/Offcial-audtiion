@@ -7,6 +7,29 @@ const router = express.Router()
 const cache = new Map()
 const TTL_MS = 20_000
 
+/**
+ * A database that accepts the connection but never answers must not leave the
+ * page loading forever. Every site build is bounded; on timeout the request
+ * fails fast with 503 so the client can render its error state and offer retry.
+ */
+const BUILD_TIMEOUT_MS = 9_000
+
+class TimeoutError extends Error {
+  constructor(message) {
+    super(message)
+    this.status = 503
+    this.code = 'database_timeout'
+  }
+}
+
+function withTimeout(promise, ms, message) {
+  let timer
+  const guard = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new TimeoutError(message)), ms)
+  })
+  return Promise.race([promise, guard]).finally(() => clearTimeout(timer))
+}
+
 async function cached(key, builder) {
   const hit = cache.get(key)
   if (hit && hit.expiresAt > Date.now()) return hit.value
@@ -146,7 +169,9 @@ router.get('/health', async (req, res) => {
 
 router.get('/official', async (req, res, next) => {
   try {
-    const payload = await cached('official', () => buildSite(readClient(), 'official'))
+    const payload = await cached('official', () =>
+      withTimeout(buildSite(readClient(), 'official'), BUILD_TIMEOUT_MS, 'The database did not respond in time.')
+    )
     res.json(payload)
   } catch (error) {
     next(error)
@@ -155,7 +180,9 @@ router.get('/official', async (req, res, next) => {
 
 router.get('/updates', async (req, res, next) => {
   try {
-    const payload = await cached('updates', () => buildSite(readClient(), 'updates'))
+    const payload = await cached('updates', () =>
+      withTimeout(buildSite(readClient(), 'updates'), BUILD_TIMEOUT_MS, 'The database did not respond in time.')
+    )
     res.json(payload)
   } catch (error) {
     next(error)
