@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { NavLink, Route, Routes } from 'react-router-dom'
 import { useAuth } from '../lib/auth.jsx'
-import { adminRequest } from '../lib/api.js'import { RESOURCES } from './schema.js'
+import { adminRequest, request } from '../lib/api.js'import { RESOURCES } from './schema.js'
 import ResourcePanel from './ResourcePanel.jsx'
 import {
   ActivityPanel,
