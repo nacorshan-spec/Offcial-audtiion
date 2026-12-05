@@ -1,6 +1,6 @@
 import { useEffect } from 'react'
 import { Navigate, Outlet, Route, Routes, useLocation } from 'react-router-dom'
-import SiteShell from './components/SiteShell.jsx'
+import { SiteShell } from './components/SiteShell.jsx'
 import {
   ActivitiesPage,
   ArtistDetail,
