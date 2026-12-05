@@ -16,7 +16,9 @@ test('/api/updates fails fast when the database accepts but never answers', asyn
   // A TCP server that accepts connections and never replies — the shape of a
   // stalled/paused database rather than a refused one.
   const stall = http.createServer(() => {})
-  await new Promise((resolve) => stall.listen(0, '127.0.0.1', resolve))
+  // Bound to 0.0.0.0 (all interfaces) so the pre-deploy bind check reflects the
+  // real server; the fixture is still reached over 127.0.0.1 on an ephemeral port.
+  await new Promise((resolve) => stall.listen(0, '0.0.0.0', resolve))
   const stallPort = stall.address().port
 
   process.env.SUPABASE_URL = `http://127.0.0.1:${stallPort}`
@@ -31,7 +33,7 @@ test('/api/updates fails fast when the database accepts but never answers', asyn
     res.status(error?.status || 500).json({ error: error?.message, code: error?.code })
   })
 
-  const server = app.listen(0, '127.0.0.1')
+  const server = app.listen(0, '0.0.0.0')
   await new Promise((resolve) => server.once('listening', resolve))
   const port = server.address().port
 
