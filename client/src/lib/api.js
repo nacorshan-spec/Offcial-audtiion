@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 
 const CACHE_TTL_MS = 20_000
+const REQUEST_TIMEOUT_MS = 15_000
 const cache = new Map()
 
 export function clearApiCache() {
@@ -8,10 +9,25 @@ export function clearApiCache() {
 }
 
 async function request(path, options = {}) {
-  const response = await fetch(path, {
-    headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
-    ...options
-  })
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
+  let response
+  try {
+    response = await fetch(path, {
+      headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
+      signal: controller.signal,
+      ...options
+    })
+  } catch (error) {
+    clearTimeout(timer)
+    if (error?.name === 'AbortError') {
+      const timeout = new Error('The server took too long to respond. Please try again.')
+      timeout.status = 504
+      throw timeout
+    }
+    throw error
+  }
+  clearTimeout(timer)
   const text = await response.text()
   let body = null
   try {

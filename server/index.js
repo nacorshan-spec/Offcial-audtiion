@@ -54,7 +54,8 @@ app.use((req, res) => res.status(404).json({ error: 'Not found' }))
 app.use((error, req, res, next) => {
   console.error('[k]', req.method, req.originalUrl, error?.message)
   if (res.headersSent) return next(error)
-  res.status(500).json({ error: error?.message || 'Unexpected server error' })
+  const status = Number.isInteger(error?.status) ? error.status : 500
+  res.status(status).json({ error: error?.message || 'Unexpected server error', code: error?.code })
 })
 
 const server = app.listen(config.port, '0.0.0.0', () => {
