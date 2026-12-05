@@ -20,6 +20,7 @@ export function AuthProvider({ children }) {
   useEffect(() => {
     let alive = true
     let unsubscribe = () => {}
+    let readyTimer = null
 
     fetch('/api/config')
       .then((response) => response.json())
@@ -35,11 +36,21 @@ export function AuthProvider({ children }) {
               storageKey: 'k-entertainment-admin'
             }
           })
-          supabaseClient.auth.getSession().then(({ data }) => {
-            if (!alive) return
-            setSession(data.session || null)
-            setReady(true)
-          })
+          supabaseClient.auth
+            .getSession()
+            .then(({ data }) => {
+              if (!alive) return
+              setSession(data.session || null)
+              setReady(true)
+            })
+            .catch(() => {
+              if (alive) setReady(true)
+            })
+          // Never leave the administrator gate stuck on "checking" if the session
+          // lookup stalls: the sign-in form must always become reachable.
+          readyTimer = setTimeout(() => {
+            if (alive) setReady(true)
+          }, 4000)
           const { data: listener } = supabaseClient.auth.onAuthStateChange((_event, nextSession) => {
             setSession(nextSession || null)
           })
@@ -54,6 +65,7 @@ export function AuthProvider({ children }) {
 
     return () => {
       alive = false
+      if (readyTimer) clearTimeout(readyTimer)
       unsubscribe()
     }
   }, [])

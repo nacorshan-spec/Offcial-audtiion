@@ -25,7 +25,9 @@ export const config = {
   ),
   adminEmail: clean(process.env.ADMIN_EMAIL || 'nacorshan@gmail.com').toLowerCase(),
   officialUrl: clean(process.env.K_OFFICIAL_URL) || '/',
-  updatesUrl: clean(process.env.K_UPDATES_URL) || '/updates',
+  // The K— Updates link on K Official must resolve to the exact published
+  // K— Updates URL. Override with K_UPDATES_URL if it ever moves.
+  updatesUrl: clean(process.env.K_UPDATES_URL) || 'https://ke-pulse-hub.base44.app',
   timezone: 'Asia/Manila',
   maxUploadBytes: Number(process.env.MAX_UPLOAD_BYTES || 8 * 1024 * 1024),
   allowedMime: ['image/jpeg', 'image/png', 'image/webp']

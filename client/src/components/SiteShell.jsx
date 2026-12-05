@@ -26,6 +26,22 @@ const UPDATES_NAV = [
   { to: '/updates/notices', label: 'Official Notices' }
 ]
 
+const isExternalHref = (href) => /^https?:\/\//i.test(String(href || ''))
+
+/**
+ * Cross-site link. The arrow only marks an external destination and is hidden
+ * from assistive technology, so the accessible name stays exactly the site
+ * name ("K— Updates") instead of "K— Updates ↗".
+ */
+function SisterLink({ href, label }) {
+  return (
+    <a href={href}>
+      {label}
+      <span aria-hidden="true">{isExternalHref(href) ? ' ↗' : ''}</span>
+    </a>
+  )
+}
+
 export function SiteShell({ site = 'official', children }) {
   const config = useSiteConfig()
   const links = siteLinks(config)
@@ -61,7 +77,7 @@ export function SiteShell({ site = 'official', children }) {
               {wordmark}
             </Link>
             <div className="site-header__aside">
-              <a href={sister}>{sisterLabel} ↗</a>
+              <SisterLink href={sister} label={sisterLabel} />
               <Link to="/admin">Admin</Link>
             </div>
           </div>
@@ -102,7 +118,7 @@ export function SiteShell({ site = 'official', children }) {
                 {item.label}
               </NavLink>
             ))}
-            <a href={sister}>{sisterLabel} ↗</a>
+            <SisterLink href={sister} label={sisterLabel} />
           </div>
         </div>
       </header>
@@ -143,7 +159,7 @@ export function SiteShell({ site = 'official', children }) {
                 <Link to="/updates/music-releases">Music Releases</Link>
                 <Link to="/updates/events">Events</Link>
                 <Link to="/updates/notices">Official Notices</Link>
-                <a href={sister}>{sisterLabel} ↗</a>
+                <SisterLink href={sister} label={sisterLabel} />
               </div>
             </div>
           </div>
