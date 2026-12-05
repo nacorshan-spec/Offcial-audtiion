@@ -35,15 +35,19 @@ function originOf(req) {
 async function schemaState() {
   const db = getAdminClient()
   if (!db) return { checked: false, applied: false, missingTables: TABLES }
-  const missingTables = []
-  for (const table of TABLES) {
-    try {
-      const { error } = await db.from(table).select('id', { count: 'exact', head: true })
-      if (error) missingTables.push(table)
-    } catch {
-      missingTables.push(table)
-    }
-  }
+  // Probed concurrently: 17 sequential round-trips exceeded the probe deadline and
+  // reported "not checked", which looked like missing tables even when they existed.
+  const results = await Promise.all(
+    TABLES.map(async (table) => {
+      try {
+        const { error } = await db.from(table).select('id', { count: 'exact', head: true })
+        return error ? table : null
+      } catch {
+        return table
+      }
+    })
+  )
+  const missingTables = results.filter(Boolean)
   return { checked: true, applied: missingTables.length === 0, missingTables }
 }
 
