@@ -61,7 +61,7 @@ async function ensureAdminProfile(db, user) {
       {
         id: user.id,
         email: config.adminEmail,
-        display_name: 'K Entertainment Administrator',
+        full_name: 'K Entertainment Administrator',
         role: 'admin',
         is_active: true
       },
