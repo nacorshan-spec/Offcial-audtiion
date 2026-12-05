@@ -39,7 +39,18 @@ function fakeDb(scheduledByTable = {}) {
         },
         then(resolve) {
           calls.push({ ...state })
-          const data = state.op === 'select' ? scheduledByTable[table] || [] : null
+          let data = null
+          if (state.op === 'select') {
+            // Apply the same filters the real database would apply.
+            data = (scheduledByTable[table] || []).filter((row) => {
+              if (state.status && row.status !== state.status) return false
+              if (state.lte) {
+                const [column, value] = state.lte
+                if (!row[column] || new Date(row[column]).getTime() > new Date(value).getTime()) return false
+              }
+              return true
+            })
+          }
           return Promise.resolve({ data, error: null }).then(resolve)
         }
       }
