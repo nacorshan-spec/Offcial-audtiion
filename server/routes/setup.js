@@ -6,7 +6,7 @@
  */
 
 import express from 'express'
-import { config, canWrite, isConfigured, missingEnvironment, keySummary, STORAGE_BUCKETS } from '../lib/config.js'
+import { config, canWrite, isConfigured, missingEnvironment, keySummary, STORAGE_BUCKETS, supabaseProjectRef, EXPECTED_SUPABASE_PROJECT } from '../lib/config.js'
 import { getAdminClient } from '../lib/supabase.js'
 import { requireAdmin } from '../lib/auth.js'
 import { ensureAdminAccount, readAdminState, sendAdminPasswordEmail, isAuthorizedAdmin } from '../lib/admin-account.js'
@@ -62,6 +62,17 @@ router.get('/setup/status', async (req, res) => {
     keys: keySummary(),
     adminEmail: config.adminEmail,
     timezone: config.timezone,
+    supabase: {
+      // Both websites must share this one project.
+      projectRef: supabaseProjectRef,
+      expectedProjectRef: EXPECTED_SUPABASE_PROJECT,
+      matchesExpected: supabaseProjectRef === EXPECTED_SUPABASE_PROJECT,
+      urlConfigured: Boolean(config.supabaseUrl)
+    },
+    sites: {
+      official: config.officialUrl,
+      updates: config.updatesUrl
+    },
     schema,
     buckets: {
       expected: STORAGE_BUCKETS,

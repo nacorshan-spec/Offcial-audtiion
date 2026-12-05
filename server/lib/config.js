@@ -24,7 +24,9 @@ export const config = {
       process.env.SUPABASE_SERVICE_KEY
   ),
   adminEmail: clean(process.env.ADMIN_EMAIL || 'nacorshan@gmail.com').toLowerCase(),
-  officialUrl: clean(process.env.K_OFFICIAL_URL) || '/',
+  // K Official and K— Updates are two separate public domains. Each site links
+  // to the other with its own absolute address, never an internal route.
+  officialUrl: clean(process.env.K_OFFICIAL_URL) || 'https://k-entertainment.base44.app',
   // The K— Updates link on K Official must resolve to the exact published
   // K— Updates URL. Override with K_UPDATES_URL if it ever moves.
   updatesUrl: clean(process.env.K_UPDATES_URL) || 'https://ke-pulse-hub.base44.app',
@@ -32,6 +34,21 @@ export const config = {
   maxUploadBytes: Number(process.env.MAX_UPLOAD_BYTES || 8 * 1024 * 1024),
   allowedMime: ['image/jpeg', 'image/png', 'image/webp']
 }
+
+/**
+ * Both websites must read from ONE Supabase project. The ref is derived from
+ * SUPABASE_URL so a URL pointing at a different project is detectable at
+ * runtime instead of silently splitting content into two databases.
+ */
+export function projectRefFromUrl(url) {
+  const match = /^https:\/\/([a-z0-9-]+)\.supabase\.co\/?$/i.exec(clean(url))
+  return match ? match[1] : ''
+}
+
+export const EXPECTED_SUPABASE_PROJECT =
+  clean(process.env.EXPECTED_SUPABASE_PROJECT) || 'nlfzqowahwlmczjhumjm'
+
+export const supabaseProjectRef = projectRefFromUrl(config.supabaseUrl)
 
 export const STORAGE_BUCKETS = [
   'official-brand-assets',
