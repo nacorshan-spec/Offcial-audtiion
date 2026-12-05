@@ -25,8 +25,12 @@ Add these in **Settings → Env Vars** for this branch (they are used by the dep
 | Variable | Where it comes from |
 | --- | --- |
 | `SUPABASE_URL` | Supabase → Project Settings → API → Project URL |
-| `SUPABASE_ANON_KEY` | Same page → publishable / anon key (public, safe in the browser) |
-| `SUPABASE_SERVICE_ROLE_KEY` | Same page → service_role key (**server only, never exposed**) |
+| `SUPABASE_ANON_KEY` | Same page → publishable key (`sb_publishable_…`) or legacy anon JWT. Public by design, used by the browser for sign-in |
+| `SUPABASE_SERVICE_ROLE_KEY` | Same page → secret key (`sb_secret_…`) or service_role JWT. **Server only, never sent to the browser** |
+
+The server also accepts the aliases `SUPABASE_PUBLISHABLE_KEY`, `SUPABASE_SECRET_KEY` and
+`SUPABASE_SERVICE_KEY`, and reports which key *type* it loaded (`sb_publishable`, `sb_secret`, `jwt`)
+without ever printing a key value.
 
 Optional: `K_OFFICIAL_URL` and `K_UPDATES_URL` if you ever want the cross-site links to point at a
 separate domain. By default they point at `/` and `/updates` of this deployment, so no link is broken.
@@ -38,8 +42,31 @@ it. It is idempotent and additive: it creates tables, foreign keys, indexes, tri
 Security policies, storage buckets and the scheduled-publishing function. It does not drop or delete
 existing data, so it is safe to run against a project that already has tables.
 
-Then create the administrator account in **Supabase → Authentication → Users** with the email
-`nacorshan@gmail.com`. The server grants administrator rights to that email only.
+Alternative: connect the database in **Settings → Supabase → Verify database connection** and the
+schema can be applied from here with a reviewed SQL run.
+
+### c. The administrator account is created for you
+
+On boot the server calls the Supabase Admin API with the secret key and, **only** for
+`nacorshan@gmail.com`:
+
+1. looks the account up (it never creates a duplicate),
+2. creates it once with the email confirmed if it is missing,
+3. guarantees the `profiles` row has `role = 'admin'`.
+
+No password is created, stored or logged by this app. Open `/admin`, click **Email me a password setup
+link** and set your own password through Supabase's recovery email. If Supabase reports that it did not
+accept the request, set **Authentication → URL Configuration → Site URL** to this deployment's URL.
+
+### d. Verify the integration
+
+Sign in at `/admin`. The **Overview → Supabase connection** card shows the project URL, the loaded key
+types, whether the schema and all 12 buckets exist, and the administrator's Auth + role state.
+
+**Run integration test** executes the real end-to-end check from the server: database write/update,
+Storage upload and public read, publish visibility on *both* websites, anonymous RLS read, the
+scheduled-publishing worker, and admin-route protection. Every temporary row and test image is removed
+at the end. It is not a mock — a red step means the live Supabase project needs attention.
 
 ---
 
