@@ -27,6 +27,8 @@ export function useSiteConfig() {
 export function siteLinks(config) {
   return {
     official: config?.officialUrl || '/',
-    updates: config?.updatesUrl || '/updates'
+    // The K— Updates link must resolve to the published K— Updates site from the
+    // first paint, so it does not depend on the async /api/config response.
+    updates: config?.updatesUrl || 'https://ke-pulse-hub.base44.app'
   }
 }
