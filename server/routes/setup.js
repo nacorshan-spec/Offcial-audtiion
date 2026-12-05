@@ -37,8 +37,12 @@ async function schemaState() {
   if (!db) return { checked: false, applied: false, missingTables: TABLES }
   const missingTables = []
   for (const table of TABLES) {
-    const { error } = await db.from(table).select('id', { count: 'exact', head: true })
-    if (error) missingTables.push(table)
+    try {
+      const { error } = await db.from(table).select('id', { count: 'exact', head: true })
+      if (error) missingTables.push(table)
+    } catch {
+      missingTables.push(table)
+    }
   }
   return { checked: true, applied: missingTables.length === 0, missingTables }
 }
@@ -46,15 +50,57 @@ async function schemaState() {
 async function bucketState() {
   const db = getAdminClient()
   if (!db) return { checked: false, present: [], missing: STORAGE_BUCKETS }
-  const { data, error } = await db.storage.listBuckets()
+  let result
+  try {
+    result = await db.storage.listBuckets()
+  } catch (error) {
+    return { checked: false, present: [], missing: STORAGE_BUCKETS, error: error.message }
+  }
+  const { data, error } = result
   if (error) return { checked: false, present: [], missing: STORAGE_BUCKETS, error: error.message }
   const present = (data || []).map((bucket) => bucket.name)
   return { checked: true, present, missing: STORAGE_BUCKETS.filter((name) => !present.includes(name)) }
 }
 
+/**
+ * Probes run against a database that may be unreachable. Each one is bounded
+ * and falls back to a degraded-but-valid shape so the setup screen always
+ * renders a readiness report instead of hanging or returning a 500.
+ */
+const PROBE_TIMEOUT_MS = 4000
+
+async function probe(run, fallback) {
+  let timer
+  try {
+    return await Promise.race([
+      Promise.resolve()
+        .then(run)
+        .catch(() => fallback),
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve(fallback), PROBE_TIMEOUT_MS)
+      })
+    ])
+  } catch {
+    return fallback
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 /** Public, non-sensitive readiness report used by the dashboard setup screen. */
 router.get('/setup/status', async (req, res) => {
-  const [schema, buckets, admin] = await Promise.all([schemaState(), bucketState(), readAdminState()])
+  const [schema, buckets, admin] = await Promise.all([
+    probe(schemaState, { checked: false, applied: false, missingTables: TABLES }),
+    probe(bucketState, { checked: false, present: [], missing: STORAGE_BUCKETS }),
+    probe(readAdminState, {
+      email: config.adminEmail,
+      exists: false,
+      emailConfirmed: false,
+      signedIn: false,
+      profileRole: null,
+      error: 'Database unreachable'
+    })
+  ])
   res.json({
     configured: isConfigured(),
     writable: canWrite(),
