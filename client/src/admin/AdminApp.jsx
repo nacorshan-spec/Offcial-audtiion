@@ -1,8 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { NavLink, Route, Routes } from 'react-router-dom'
 import { useAuth } from '../lib/auth.jsx'
-import { adminRequest } from '../lib/api.js'
-import { RESOURCES } from './schema.js'
+import { adminRequest } from '../lib/api.js'import { RESOURCES } from './schema.js'
 import ResourcePanel from './ResourcePanel.jsx'
 import {
   ActivityPanel,
@@ -65,7 +64,28 @@ function Login({ config, signIn }) {
   const [password, setPassword] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState(null)
+  const [linkBusy, setLinkBusy] = useState(false)
+  const [notice, setNotice] = useState(null)
 
+  const sendSetupLink = async () => {
+    setLinkBusy(true)
+    setError(null)
+    setNotice(null)
+    try {
+      const result = await request('/api/auth/password-reset', {
+        method: 'POST',
+        body: JSON.stringify({ email: email.trim() || config?.adminEmail })
+      })
+      setNotice(
+        result?.message ||
+          'If that address belongs to the administrator, a password setup email is on its way.'
+      )
+    } catch (linkError) {
+      setError(linkError.message)
+    } finally {
+      setLinkBusy(false)
+    }
+  }
   const submit = async (event) => {
     event.preventDefault()
     setBusy(true)
@@ -109,10 +129,14 @@ function Login({ config, signIn }) {
           />
         </label>
         {error ? <p className="ad-error">{error}</p> : null}
+        {notice ? <p className="ad-hint">{notice}</p> : null}
         <button type="submit" className="ad-btn ad-btn--solid" disabled={busy}>
           {busy ? 'Signing in…' : 'Sign in'}
         </button>
       </form>
+      <button type="button" className="ad-linkbtn" onClick={sendSetupLink} disabled={linkBusy}>
+        {linkBusy ? 'Sending…' : 'Email me a password setup link'}
+      </button>
       <p className="ad-gate__note">
         Administrator: {config?.adminEmail || 'nacorshan@gmail.com'} · Authentication by Supabase Auth
       </p>
