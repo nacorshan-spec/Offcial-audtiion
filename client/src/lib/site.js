@@ -1,0 +1,32 @@
+import { useEffect, useState } from 'react'
+import { apiGet } from './api'
+
+let cachedConfig = null
+
+/** Public runtime config (site URLs, storage base URL, admin email). */
+export function useSiteConfig() {
+  const [config, setConfig] = useState(cachedConfig)
+
+  useEffect(() => {
+    if (cachedConfig) return
+    let alive = true
+    apiGet('/api/config')
+      .then((payload) => {
+        cachedConfig = payload
+        if (alive) setConfig(payload)
+      })
+      .catch(() => {})
+    return () => {
+      alive = false
+    }
+  }, [])
+
+  return config
+}
+
+export function siteLinks(config) {
+  return {
+    official: config?.officialUrl || '/',
+    updates: config?.updatesUrl || '/updates'
+  }
+}
