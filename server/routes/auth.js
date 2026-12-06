@@ -80,6 +80,33 @@ router.get('/auth/session', async (req, res) => {
   })
 })
 
+/**
+ * Starts a real OAuth handshake with Supabase for a provider that the project
+ * itself reports as enabled. Nothing is faked: if the provider is not
+ * configured in Supabase, the visitor is returned to /login with a notice.
+ */
+router.get('/auth/oauth/:provider', async (req, res) => {
+  const provider = String(req.params.provider || '').toLowerCase()
+  const providers = await readProviders()
+
+  if (!['google', 'apple', 'discord'].includes(provider) || !providers[provider]) {
+    return res.redirect(
+      `/login?error=${encodeURIComponent(
+        `${provider} sign-in is not enabled for this project yet.`
+      )}`
+    )
+  }
+  if (!config.supabaseUrl || !config.supabaseAnonKey) {
+    return res.redirect(`/login?error=${encodeURIComponent('Supabase is not configured yet.')}`)
+  }
+
+  const target = new URL(`${config.supabaseUrl}/auth/v1/authorize`)
+  target.searchParams.set('provider', provider)
+  target.searchParams.set('redirect_to', `${originOf(req)}/auth/callback`)
+  target.searchParams.set('apikey', config.supabaseAnonKey)
+  res.redirect(target.toString())
+})
+
 router.post('/auth/register', async (req, res) => {
   const email = normalizeEmail(req.body?.email)
   const password = String(req.body?.password || '')
