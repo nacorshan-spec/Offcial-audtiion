@@ -1,9 +1,9 @@
 {
-  "name": "k-entertainment",
+  "name": "k-global-audition",
   "private": true,
   "version": "1.0.0",
   "type": "module",
-  "description": "K Official + K— Updates — two connected websites sharing one Supabase database and storage system.",
+  "description": "K-GLOBAL AUDITION — international audition platform with Supabase auth, applications and an admin dashboard.",
   "engines": {
     "node": ">=20.11"
   },
