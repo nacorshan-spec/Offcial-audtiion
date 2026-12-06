@@ -1,492 +1,520 @@
 import express from 'express'
 import multer from 'multer'
-import { randomUUID } from 'node:crypto'
-import { requireAdmin, readSession, logActivity, isAdminEmail } from '../lib/auth.js'
+import { config } from '../lib/config.js'
 import { getAdminClient } from '../lib/supabase.js'
-import { RESOURCES, pickFields, validate, applyStatusRules, slugify, ASSET_REFERENCES } from '../lib/resources.js'
-import { config, STORAGE_BUCKETS, canWrite, missingEnvironment } from '../lib/config.js'
-import { publishDueContent, manilaToUtcIso } from '../lib/schedule.js'
-import { invalidatePublicCache } from './public.js'
+import { requireAdmin } from '../lib/auth.js'
+import { fileExtension, slugify } from '../lib/domain.js'
+import { hydrateApplication, isPublicBucket, uploadFile } from '../lib/storage.js'
 
 const router = express.Router()
+router.use(requireAdmin)
 
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: config.maxUploadBytes, files: 1 },
-  fileFilter: (req, file, cb) => {
-    if (!config.allowedMime.includes(file.mimetype)) {
-      return cb(new Error('Only JPG, PNG and WEBP images are allowed'))
-    }
-    cb(null, true)
-  }
+  limits: { fileSize: config.maxUploadBytes, files: 1 }
 })
 
-const DATE_FIELDS = ['scheduled_for', 'published_at', 'starts_at', 'ends_at', 'debut_date', 'release_date', 'joined_at', 'left_at']
+const fail = (res, message, status = 400) => res.status(status).json({ error: message })
 
-function normalizeDates(payload) {
-  for (const field of DATE_FIELDS) {
-    if (payload[field]) {
-      const iso = manilaToUtcIso(payload[field])
-      if (iso) payload[field] = iso
-    }
+function pick(body, fields) {
+  const out = {}
+  for (const field of fields) {
+    if (body?.[field] === undefined) continue
+    const raw = body[field]
+    out[field] = raw === '' || raw === null ? null : raw
   }
-  return payload
+  return out
 }
 
-async function uniqueSlug(db, table, base, currentId) {
+function num(value) {
+  if (value === '' || value === null || value === undefined) return null
+  const parsed = Number(value)
+  return Number.isFinite(parsed) ? parsed : null
+}
+
+async function uniqueSlug(db, table, base, ignoreId = null) {
   const root = slugify(base) || `item-${Date.now()}`
-  for (let attempt = 0; attempt < 40; attempt += 1) {
-    const candidate = attempt === 0 ? root : `${root}-${attempt + 1}`
-    const { data } = await db.from(table).select('id').eq('slug', candidate).limit(1)
-    if (!data || data.length === 0) return candidate
-    if (currentId && data[0].id === currentId) return candidate
+  let candidate = root
+  for (let attempt = 1; attempt < 40; attempt += 1) {
+    let query = db.from(table).select('id').eq('slug', candidate)
+    if (ignoreId) query = query.neq('id', ignoreId)
+    const { data } = await query.maybeSingle()
+    if (!data) return candidate
+    candidate = `${root}-${attempt + 1}`
   }
   return `${root}-${Date.now()}`
 }
 
-function requireWritable(res) {
-  if (!canWrite()) {
-    res.status(503).json({
-      error: 'The Supabase service role key is not configured, so changes cannot be saved.',
-      missing: missingEnvironment()
-    })
-    return false
-  }
-  return true
-}
-
-// --- session / status (no admin guard on session) ---------------------
-router.get('/session', async (req, res) => {
-  const session = await readSession(req)
-  res.json({ ...session, adminEmail: config.adminEmail, configured: canWrite() })
-})
-
-router.use(requireAdmin)
-
-router.get('/status', async (req, res) => {
+router.get('/stats', async (req, res) => {
   const db = getAdminClient()
-  let schema = 'unknown'
-  if (db) {
-    const { error } = await db.from('announcements').select('id').limit(1)
-    schema = error ? (error.code || error.message) : 'ready'
+  if (!db) return res.json({ setupRequired: true, stats: null })
+
+  const count = async (table, apply) => {
+    let query = db.from(table).select('id', { count: 'exact', head: true })
+    if (apply) query = apply(query)
+    const { count: value } = await query
+    return value || 0
   }
-  res.json({
-    configured: canWrite(),
-    missing: missingEnvironment(),
-    schema,
-    adminEmail: config.adminEmail,
-    timezone: config.timezone,
-    buckets: STORAGE_BUCKETS,
-    maxUploadBytes: config.maxUploadBytes
-  })
-})
 
-// --- overview ---------------------------------------------------------
-router.get('/overview', async (req, res, next) => {
-  if (!requireWritable(res)) return
-  const db = getAdminClient()
-  try {
-    const counts = {}
-    for (const table of ['artists', 'groups', 'discography', 'releases', 'events', 'announcements', 'news_articles', 'merchandise', 'media_assets']) {
-      const { count } = await db.from(table).select('id', { count: 'exact', head: true })
-      counts[table] = count || 0
-    }
-    const [drafts, scheduled, activity, notifications, publishing] = await Promise.all([
-      db.from('announcements').select('id', { count: 'exact', head: true }).in('status', ['draft', 'scheduled']),
-      db.from('announcements').select('id,title,status,scheduled_for,category').eq('status', 'scheduled').order('scheduled_for'),
-      db.from('activity_logs').select('*').order('created_at', { ascending: false }).limit(12),
-      db.from('notifications').select('*').order('created_at', { ascending: false }).limit(6),
-      db.from('publishing_log').select('*').order('created_at', { ascending: false }).limit(8)
-    ])
-    res.json({
-      counts,
-      pendingAnnouncements: drafts.count || 0,
-      scheduled: scheduled.data || [],
-      activity: activity.data || [],
-      notifications: notifications.data || [],
-      publishing: publishing.data || []
-    })
-  } catch (error) {
-    next(error)
-  }
-})
-
-// --- scheduled publishing --------------------------------------------
-router.get('/schedule', async (req, res, next) => {
-  if (!requireWritable(res)) return
-  const db = getAdminClient()
-  try {
-    const [announcements, news, log] = await Promise.all([
-      db.from('announcements').select('id,title,category,status,scheduled_for,published_at').order('scheduled_for', { ascending: true }).limit(80),
-      db.from('news_articles').select('id,title,category,status,scheduled_for,published_at').order('scheduled_for', { ascending: true }).limit(80),
-      db.from('publishing_log').select('*').order('created_at', { ascending: false }).limit(30)
-    ])
-    res.json({
-      announcements: announcements.data || [],
-      news: news.data || [],
-      log: log.data || [],
-      timezone: config.timezone,
-      serverTime: new Date().toISOString()
-    })
-  } catch (error) {
-    next(error)
-  }
-})
-
-router.post('/publish-due', async (req, res, next) => {
-  if (!requireWritable(res)) return
-  try {
-    const result = await publishDueContent(getAdminClient(), { method: 'manual' })
-    await logActivity(req, 'publish-due', 'publishing', null, { count: result.published.length })
-    invalidatePublicCache()
-    res.json(result)
-  } catch (error) {
-    next(error)
-  }
-})
-
-// --- settings ---------------------------------------------------------
-router.get('/settings', async (req, res, next) => {
-  if (!requireWritable(res)) return
-  try {
-    const { data, error } = await getAdminClient().from('site_settings').select('*')
-    if (error) throw new Error(error.message)
-    res.json({ settings: Object.fromEntries((data || []).map((r) => [r.key, r.value || {}])) })
-  } catch (error) {
-    next(error)
-  }
-})
-
-router.put('/settings/:key', async (req, res, next) => {
-  if (!requireWritable(res)) return
-  const db = getAdminClient()
-  const key = String(req.params.key)
-  if (!['official', 'updates'].includes(key)) return res.status(400).json({ error: 'Unknown settings group' })
-  try {
-    const { data: existing } = await db.from('site_settings').select('value').eq('key', key).maybeSingle()
-    const merged = { ...(existing?.value || {}), ...(req.body || {}) }
-    const { data, error } = await db
-      .from('site_settings')
-      .upsert({ key, value: merged, updated_at: new Date().toISOString() }, { onConflict: 'key' })
-      .select()
-      .single()
-    if (error) throw new Error(error.message)
-    await logActivity(req, 'update-settings', 'site_settings', key)
-    invalidatePublicCache()
-    res.json({ setting: data })
-  } catch (error) {
-    next(error)
-  }
-})
-
-// --- media library ----------------------------------------------------
-router.get('/media', async (req, res, next) => {
-  if (!requireWritable(res)) return
-  try {
-    let query = getAdminClient().from('media_assets').select('*').order('created_at', { ascending: false }).limit(300)
-    if (req.query.bucket) query = query.eq('bucket', req.query.bucket)
-    const { data, error } = await query
-    if (error) throw new Error(error.message)
-    res.json({ media: data || [] })
-  } catch (error) {
-    next(error)
-  }
-})
-
-router.post('/upload', (req, res) => {
-  upload.single('file')(req, res, async (uploadError) => {
-    if (uploadError) {
-      const tooLarge = uploadError.code === 'LIMIT_FILE_SIZE'
-      return res.status(400).json({
-        error: tooLarge
-          ? `Image is larger than ${Math.round(config.maxUploadBytes / 1024 / 1024)} MB`
-          : uploadError.message
-      })
-    }
-    if (!requireWritable(res)) return
-    const db = getAdminClient()
-    const bucket = String(req.body.bucket || '')
-    if (!STORAGE_BUCKETS.includes(bucket)) {
-      return res.status(400).json({ error: 'Unknown storage bucket' })
-    }
-    if (!req.file) return res.status(400).json({ error: 'No file received' })
-    if (!config.allowedMime.includes(req.file.mimetype)) {
-      return res.status(400).json({ error: 'Only JPG, PNG and WEBP images are allowed' })
-    }
-
-    const ext = req.file.mimetype === 'image/png' ? 'png' : req.file.mimetype === 'image/webp' ? 'webp' : 'jpg'
-    const now = new Date()
-    const objectPath = `${now.getUTCFullYear()}/${String(now.getUTCMonth() + 1).padStart(2, '0')}/${randomUUID()}.${ext}`
-
-    try {
-      const { error: storageError } = await db.storage.from(bucket).upload(objectPath, req.file.buffer, {
-        contentType: req.file.mimetype,
-        cacheControl: '31536000',
-        upsert: false
-      })
-      if (storageError) throw new Error(storageError.message)
-
-      const { data: publicUrlData } = db.storage.from(bucket).getPublicUrl(objectPath)
-      const publicUrl = publicUrlData?.publicUrl || null
-
-      const { data: asset, error: dbError } = await db
-        .from('media_assets')
-        .insert({
-          bucket,
-          path: objectPath,
-          public_url: publicUrl,
-          mime_type: req.file.mimetype,
-          size_bytes: req.file.size,
-          uploaded_by: req.admin.email
-        })
-        .select()
-        .single()
-      if (dbError) throw new Error(dbError.message)
-
-      await logActivity(req, 'upload-media', 'media_assets', asset.id, { bucket, path: objectPath })
-      res.json({ asset, path: objectPath, bucket, publicUrl, url: publicUrl })
-    } catch (error) {
-      res.status(500).json({ error: `Upload failed: ${error.message}` })
-    }
-  })
-})
-
-async function assetInUse(db, bucket, path) {
-  for (const ref of ASSET_REFERENCES) {
-    const columns = [...(ref.columns || []), ...(ref.listColumns || [])]
-    const { data, error } = await db.from(ref.table).select(['id', ...columns].join(',')).limit(2000)
-    if (error) continue
-    for (const row of data || []) {
-      for (const column of ref.columns || []) {
-        if (row[column] === path) return { table: ref.table, id: row.id, column }
-      }
-      for (const column of ref.listColumns || []) {
-        const list = row[column]
-        if (Array.isArray(list) && list.includes(path)) return { table: ref.table, id: row.id, column }
-      }
-    }
-  }
-  return null
-}
-
-router.delete('/media/:id', async (req, res, next) => {
-  if (!requireWritable(res)) return
-  const db = getAdminClient()
-  try {
-    const { data: asset, error } = await db.from('media_assets').select('*').eq('id', req.params.id).maybeSingle()
-    if (error) throw new Error(error.message)
-    if (!asset) return res.status(404).json({ error: 'Media file not found' })
-
-    const usage = await assetInUse(db, asset.bucket, asset.path)
-    if (usage) {
-      return res.status(409).json({
-        error: `This image is still used by ${usage.table} (${usage.column}). Replace it there first.`
-      })
-    }
-
-    const { error: removeError } = await db.storage.from(asset.bucket).remove([asset.path])
-    if (removeError) throw new Error(removeError.message)
-    await db.from('media_assets').delete().eq('id', asset.id)
-    await logActivity(req, 'delete-media', 'media_assets', asset.id, { bucket: asset.bucket, path: asset.path })
-    res.json({ deleted: true })
-  } catch (error) {
-    next(error)
-  }
-})
-
-// --- user management --------------------------------------------------
-router.get('/users', async (req, res, next) => {
-  if (!requireWritable(res)) return
-  const db = getAdminClient()
-  try {
-    const { data, error } = await db.from('profiles').select('*').order('created_at', { ascending: false })
-    if (error) throw new Error(error.message)
-    let authUsers = []
-    try {
-      const { data: listed } = await db.auth.admin.listUsers({ page: 1, perPage: 100 })
-      authUsers = (listed?.users || []).map((u) => ({
-        id: u.id,
-        email: u.email,
-        last_sign_in_at: u.last_sign_in_at,
-        created_at: u.created_at
-      }))
-    } catch {
-      authUsers = []
-    }
-    res.json({ profiles: data || [], authUsers })
-  } catch (error) {
-    next(error)
-  }
-})
-
-router.post('/users', async (req, res, next) => {
-  if (!requireWritable(res)) return
-  const db = getAdminClient()
-  const email = String(req.body.email || '').trim().toLowerCase()
-  if (!email) return res.status(400).json({ error: 'email is required' })
-  const requestedRole = String(req.body.role || 'editor')
-  const role = isAdminEmail(email) ? 'admin' : requestedRole === 'admin' ? 'editor' : requestedRole
-  try {
-    const { data: listed } = await db.auth.admin.listUsers({ page: 1, perPage: 200 })
-    const user = (listed?.users || []).find((u) => String(u.email || '').toLowerCase() === email)
-    if (!user) {
-      return res.status(404).json({
-        error: 'No Supabase account uses that email yet. Create the account in Supabase → Authentication → Users first.'
-      })
-    }
-    const { data, error } = await db
-      .from('profiles')
-      .upsert(
-        { id: user.id, email, full_name: req.body.full_name || null, role, is_active: true },
-        { onConflict: 'id' }
-      )
-      .select()
-      .single()
-    if (error) throw new Error(error.message)
-    await logActivity(req, 'upsert-user', 'profiles', user.id, { email, role })
-    res.json({ profile: data })
-  } catch (error) {
-    next(error)
-  }
-})
-
-router.patch('/users/:id', async (req, res, next) => {
-  if (!requireWritable(res)) return
-  const db = getAdminClient()
-  try {
-    const { data: existing } = await db.from('profiles').select('*').eq('id', req.params.id).maybeSingle()
-    if (!existing) return res.status(404).json({ error: 'Profile not found' })
-    const patch = {}
-    if ('full_name' in req.body) patch.full_name = req.body.full_name || null
-    if ('is_active' in req.body) patch.is_active = Boolean(req.body.is_active)
-    if ('role' in req.body) {
-      patch.role = isAdminEmail(existing.email) ? 'admin' : req.body.role === 'admin' ? 'editor' : req.body.role
-    }
-    const { data, error } = await db.from('profiles').update(patch).eq('id', req.params.id).select().single()
-    if (error) throw new Error(error.message)
-    await logActivity(req, 'update-user', 'profiles', req.params.id, patch)
-    res.json({ profile: data })
-  } catch (error) {
-    next(error)
-  }
-})
-
-router.get('/activity', async (req, res, next) => {
-  if (!requireWritable(res)) return
-  try {
-    const { data, error } = await getAdminClient()
-      .from('activity_logs')
-      .select('*')
+  const [auditions, agencies, announcements, applications, profiles] = await Promise.all([
+    db.from('auditions').select('*').order('created_at', { ascending: false }).limit(500),
+    count('agencies'),
+    count('announcements'),
+    db
+      .from('applications')
+      .select('*,auditions(title,slug)')
       .order('created_at', { ascending: false })
-      .limit(200)
-    if (error) throw new Error(error.message)
-    res.json({ activity: data || [] })
-  } catch (error) {
-    next(error)
-  }
-})
+      .limit(500),
+    db.from('profiles').select('id,email,full_name,role,created_at').order('created_at', { ascending: false }).limit(10)
+  ])
 
-// --- generic resource CRUD -------------------------------------------
-router.use('/:resource', (req, res, next) => {
-  const resource = RESOURCES[req.params.resource]
-  if (!resource) return res.status(404).json({ error: 'Unknown resource' })
-  req.definition = resource
-  next()
-})
+  if (auditions.error) return res.json({ setupRequired: true, stats: null })
 
-router.get('/:resource', async (req, res, next) => {
-  if (!requireWritable(res)) return
-  const resource = req.definition
-  try {
-    let query = getAdminClient().from(resource.table).select('*')
-    for (const rule of resource.order || []) {
-      query = query.order(rule.column, { ascending: rule.ascending !== false })
+  const auditionRows = auditions.data || []
+  const applicationRows = applications.data || []
+  const today = new Date().toISOString().slice(0, 10)
+  const byStatus = (status) => applicationRows.filter((row) => row.status === status).length
+
+  res.json({
+    setupRequired: false,
+    stats: {
+      users: profiles.data?.length ? undefined : undefined,
+      totalUsers: (profiles.data || []).length,
+      totalAuditions: auditionRows.length,
+      activeAuditions: auditionRows.filter(
+        (row) => row.status === 'published' && (!row.deadline || String(row.deadline).slice(0, 10) >= today)
+      ).length,
+      expiredAuditions: auditionRows.filter(
+        (row) => row.deadline && String(row.deadline).slice(0, 10) < today
+      ).length,
+      totalApplications: applicationRows.length,
+      pending: byStatus('submitted'),
+      underReview: byStatus('under_review'),
+      shortlisted: byStatus('shortlisted'),
+      accepted: byStatus('accepted'),
+      rejected: byStatus('rejected'),
+      agencies: agencies,
+      announcements: announcements,
+      recentRegistrations: profiles.data || [],
+      recentApplications: applicationRows.slice(0, 8)
     }
-    const limit = Math.min(Number(req.query.limit) || 300, 500)
-    const { data, error } = await query.limit(limit)
-    if (error) throw new Error(error.message)
-    res.json({ items: data || [] })
-  } catch (error) {
-    next(error)
-  }
+  })
 })
 
-router.post('/:resource', async (req, res, next) => {
-  if (!requireWritable(res)) return
-  const resource = req.definition
+/* ------------------------------- auditions ------------------------------ */
+
+router.get('/auditions', async (req, res) => {
   const db = getAdminClient()
-  try {
-    const payload = normalizeDates(pickFields(resource, req.body))
-    if (resource.slugFrom) {
-      payload.slug = await uniqueSlug(db, resource.table, payload.slug || payload[resource.slugFrom])
-    }
-    if (resource.statusAware && !payload.status) payload.status = 'draft'
-    if (resource.statusAware) payload.author_email = req.admin.email
-    const errors = validate(resource, payload)
-    if (errors.length) return res.status(400).json({ error: errors.join(', ') })
-    const finalPayload = applyStatusRules(payload)
+  if (!db) return res.json({ auditions: [] })
+  const { data, error } = await db.from('auditions').select('*').order('created_at', { ascending: false })
+  if (error) return res.json({ auditions: [], setupRequired: true })
+  res.json({ auditions: data || [] })
+})
 
-    const { data, error } = await db.from(resource.table).insert(finalPayload).select().single()
-    if (error) throw new Error(error.message)
-    await logActivity(req, `create-${req.params.resource}`, resource.table, data.id, { title: data.title || data.name })
-    invalidatePublicCache()
-    res.status(201).json({ item: data })
+const AUDITION_FIELDS = [
+  'title',
+  'agency_id',
+  'agency_name',
+  'description',
+  'cover_image_url',
+  'category',
+  'country',
+  'city',
+  'mode',
+  'opens_at',
+  'deadline',
+  'age_min',
+  'age_max',
+  'gender_requirement',
+  'nationality_requirement',
+  'required_documents',
+  'instructions',
+  'status',
+  'featured'
+]
+
+function auditionPatch(body) {
+  const patch = pick(body, AUDITION_FIELDS)
+  if (patch.age_min !== undefined) patch.age_min = num(patch.age_min)
+  if (patch.age_max !== undefined) patch.age_max = num(patch.age_max)
+  if (patch.featured !== undefined) patch.featured = Boolean(patch.featured)
+  if (patch.agency_id === '') patch.agency_id = null
+  return patch
+}
+
+router.post('/auditions', async (req, res) => {
+  const db = getAdminClient()
+  if (!db) return fail(res, 'The database is not configured yet.', 503)
+
+  const patch = auditionPatch(req.body)
+  if (!patch.title) return fail(res, 'An audition title is required.')
+  patch.slug = await uniqueSlug(db, 'auditions', patch.title)
+  patch.status = patch.status || 'draft'
+
+  const { data, error } = await db.from('auditions').insert(patch).select().maybeSingle()
+  if (error) return fail(res, error.message)
+  res.status(201).json({ audition: data })
+})
+
+router.put('/auditions/:id', async (req, res) => {
+  const db = getAdminClient()
+  if (!db) return fail(res, 'The database is not configured yet.', 503)
+
+  const patch = auditionPatch(req.body)
+  if (patch.title) patch.slug = await uniqueSlug(db, 'auditions', patch.title, req.params.id)
+  if (!Object.keys(patch).length) return fail(res, 'Nothing to update.')
+
+  const { data, error } = await db
+    .from('auditions')
+    .update(patch)
+    .eq('id', req.params.id)
+    .select()
+    .maybeSingle()
+
+  if (error) return fail(res, error.message)
+  if (!data) return fail(res, 'Audition not found.', 404)
+  res.json({ audition: data })
+})
+
+router.patch('/auditions/:id/flags', async (req, res) => {
+  const db = getAdminClient()
+  if (!db) return fail(res, 'The database is not configured yet.', 503)
+
+  const patch = {}
+  if (req.body?.status !== undefined) patch.status = String(req.body.status)
+  if (req.body?.featured !== undefined) patch.featured = Boolean(req.body.featured)
+  if (!Object.keys(patch).length) return fail(res, 'Nothing to update.')
+
+  const { data, error } = await db
+    .from('auditions')
+    .update(patch)
+    .eq('id', req.params.id)
+    .select()
+    .maybeSingle()
+
+  if (error) return fail(res, error.message)
+  res.json({ audition: data })
+})
+
+router.delete('/auditions/:id', async (req, res) => {
+  const db = getAdminClient()
+  if (!db) return fail(res, 'The database is not configured yet.', 503)
+
+  const { error } = await db.from('auditions').delete().eq('id', req.params.id)
+  if (error) {
+    return fail(res, 'This audition has applications attached, so it cannot be deleted. Unpublish it instead.', 409)
+  }
+  res.json({ ok: true })
+})
+
+/* ------------------------------ applications ---------------------------- */
+
+const APPLICATION_STATUSES = ['submitted', 'under_review', 'shortlisted', 'accepted', 'rejected']
+
+router.get('/applications', async (req, res) => {
+  const db = getAdminClient()
+  if (!db) return res.json({ applications: [] })
+
+  const status = String(req.query.status || '').trim()
+  const search = String(req.query.q || '').trim().toLowerCase()
+
+  let query = db
+    .from('applications')
+    .select('*,auditions(title,slug,category,agency_name)')
+    .order('created_at', { ascending: false })
+    .limit(300)
+
+  if (APPLICATION_STATUSES.includes(status)) query = query.eq('status', status)
+
+  const { data, error } = await query
+  if (error) return res.json({ applications: [], setupRequired: true })
+
+  let rows = data || []
+  if (search) {
+    rows = rows.filter((row) =>
+      [row.full_name, row.email, row.country, row.category, row.auditions?.title]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase()
+        .includes(search)
+    )
+  }
+
+  res.json({ applications: rows, statuses: APPLICATION_STATUSES })
+})
+
+router.get('/applications/:id', async (req, res) => {
+  const db = getAdminClient()
+  if (!db) return fail(res, 'The database is not configured yet.', 503)
+
+  const { data, error } = await db
+    .from('applications')
+    .select('*,auditions(title,slug,category,agency_name,deadline)')
+    .eq('id', req.params.id)
+    .maybeSingle()
+
+  if (error || !data) return fail(res, 'Application not found.', 404)
+
+  const { data: notes } = await db
+    .from('application_notes')
+    .select('*')
+    .eq('application_id', req.params.id)
+    .order('created_at', { ascending: false })
+
+  res.json({ application: await hydrateApplication(data), notes: notes || [] })
+})
+
+router.patch('/applications/:id', async (req, res) => {
+  const db = getAdminClient()
+  if (!db) return fail(res, 'The database is not configured yet.', 503)
+
+  const patch = {}
+  if (req.body?.status !== undefined) {
+    if (!APPLICATION_STATUSES.includes(req.body.status)) return fail(res, 'Unknown application status.')
+    patch.status = req.body.status
+  }
+  if (req.body?.internal_note !== undefined) {
+    patch.internal_note = String(req.body.internal_note || '').slice(0, 4000)
+  }
+  if (!Object.keys(patch).length) return fail(res, 'Nothing to update.')
+  patch.reviewed_at = new Date().toISOString()
+  patch.reviewed_by = req.user.email
+
+  const { data, error } = await db
+    .from('applications')
+    .update(patch)
+    .eq('id', req.params.id)
+    .select()
+    .maybeSingle()
+
+  if (error) return fail(res, error.message)
+  res.json({ application: data })
+})
+
+router.post('/applications/:id/notes', async (req, res) => {
+  const db = getAdminClient()
+  if (!db) return fail(res, 'The database is not configured yet.', 503)
+
+  const note = String(req.body?.note || '').trim()
+  if (!note) return fail(res, 'Write a note before saving.')
+
+  const { data, error } = await db
+    .from('application_notes')
+    .insert({
+      application_id: req.params.id,
+      author_email: req.user.email,
+      note: note.slice(0, 4000)
+    })
+    .select()
+    .maybeSingle()
+
+  if (error) return fail(res, error.message)
+  res.status(201).json({ note: data })
+})
+
+/* -------------------------------- agencies ------------------------------ */
+
+router.get('/agencies', async (req, res) => {
+  const db = getAdminClient()
+  if (!db) return res.json({ agencies: [] })
+  const { data, error } = await db.from('agencies').select('*').order('name')
+  if (error) return res.json({ agencies: [], setupRequired: true })
+  res.json({ agencies: data || [] })
+})
+
+const AGENCY_FIELDS = ['name', 'logo_url', 'description', 'country', 'website', 'status', 'featured']
+
+router.post('/agencies', async (req, res) => {
+  const db = getAdminClient()
+  if (!db) return fail(res, 'The database is not configured yet.', 503)
+
+  const patch = pick(req.body, AGENCY_FIELDS)
+  if (!patch.name) return fail(res, 'An agency name is required.')
+  patch.slug = await uniqueSlug(db, 'agencies', patch.name)
+  patch.status = patch.status || 'published'
+  if (patch.featured !== undefined) patch.featured = Boolean(patch.featured)
+
+  const { data, error } = await db.from('agencies').insert(patch).select().maybeSingle()
+  if (error) return fail(res, error.message)
+  res.status(201).json({ agency: data })
+})
+
+router.put('/agencies/:id', async (req, res) => {
+  const db = getAdminClient()
+  if (!db) return fail(res, 'The database is not configured yet.', 503)
+
+  const patch = pick(req.body, AGENCY_FIELDS)
+  if (patch.name) patch.slug = await uniqueSlug(db, 'agencies', patch.name, req.params.id)
+  if (patch.featured !== undefined) patch.featured = Boolean(patch.featured)
+  if (!Object.keys(patch).length) return fail(res, 'Nothing to update.')
+
+  const { data, error } = await db
+    .from('agencies')
+    .update(patch)
+    .eq('id', req.params.id)
+    .select()
+    .maybeSingle()
+
+  if (error) return fail(res, error.message)
+  res.json({ agency: data })
+})
+
+router.delete('/agencies/:id', async (req, res) => {
+  const db = getAdminClient()
+  if (!db) return fail(res, 'The database is not configured yet.', 503)
+  const { error } = await db.from('agencies').delete().eq('id', req.params.id)
+  if (error) return fail(res, error.message)
+  res.json({ ok: true })
+})
+
+/* ----------------------------- announcements ---------------------------- */
+
+router.get('/announcements', async (req, res) => {
+  const db = getAdminClient()
+  if (!db) return res.json({ announcements: [] })
+  const { data, error } = await db
+    .from('announcements')
+    .select('*')
+    .order('created_at', { ascending: false })
+  if (error) return res.json({ announcements: [], setupRequired: true })
+  res.json({ announcements: data || [] })
+})
+
+const ANNOUNCEMENT_FIELDS = [
+  'title',
+  'category',
+  'excerpt',
+  'content',
+  'cover_image_url',
+  'status',
+  'featured',
+  'scheduled_for',
+  'published_at'
+]
+
+router.post('/announcements', async (req, res) => {
+  const db = getAdminClient()
+  if (!db) return fail(res, 'The database is not configured yet.', 503)
+
+  const patch = pick(req.body, ANNOUNCEMENT_FIELDS)
+  if (!patch.title) return fail(res, 'An announcement title is required.')
+  patch.slug = await uniqueSlug(db, 'announcements', patch.title)
+  patch.status = patch.status || 'draft'
+  if (patch.featured !== undefined) patch.featured = Boolean(patch.featured)
+  if (patch.status === 'published' && !patch.published_at) {
+    patch.published_at = patch.scheduled_for || new Date().toISOString()
+  }
+
+  const { data, error } = await db.from('announcements').insert(patch).select().maybeSingle()
+  if (error) return fail(res, error.message)
+  res.status(201).json({ announcement: data })
+})
+
+router.put('/announcements/:id', async (req, res) => {
+  const db = getAdminClient()
+  if (!db) return fail(res, 'The database is not configured yet.', 503)
+
+  const patch = pick(req.body, ANNOUNCEMENT_FIELDS)
+  if (patch.title) patch.slug = await uniqueSlug(db, 'announcements', patch.title, req.params.id)
+  if (patch.featured !== undefined) patch.featured = Boolean(patch.featured)
+  if (patch.status === 'published' && !patch.published_at) {
+    patch.published_at = patch.scheduled_for || new Date().toISOString()
+  }
+  if (!Object.keys(patch).length) return fail(res, 'Nothing to update.')
+
+  const { data, error } = await db
+    .from('announcements')
+    .update(patch)
+    .eq('id', req.params.id)
+    .select()
+    .maybeSingle()
+
+  if (error) return fail(res, error.message)
+  res.json({ announcement: data })
+})
+
+router.delete('/announcements/:id', async (req, res) => {
+  const db = getAdminClient()
+  if (!db) return fail(res, 'The database is not configured yet.', 503)
+  const { error } = await db.from('announcements').delete().eq('id', req.params.id)
+  if (error) return fail(res, error.message)
+  res.json({ ok: true })
+})
+
+/* ------------------------------- settings ------------------------------- */
+
+router.get('/settings', async (req, res) => {
+  const db = getAdminClient()
+  if (!db) return res.json({ settings: {} })
+  const { data, error } = await db.from('website_settings').select('key,value')
+  if (error) return res.json({ settings: {}, setupRequired: true })
+  const settings = {}
+  for (const row of data || []) settings[row.key] = row.value
+  res.json({ settings })
+})
+
+router.put('/settings', async (req, res) => {
+  const db = getAdminClient()
+  if (!db) return fail(res, 'The database is not configured yet.', 503)
+
+  const entries = Object.entries(req.body?.settings || {})
+  if (!entries.length) return fail(res, 'Nothing to update.')
+
+  const rows = entries.map(([key, value]) => ({
+    key: String(key).slice(0, 120),
+    value: value === null || value === undefined ? null : String(value).slice(0, 8000),
+    updated_at: new Date().toISOString()
+  }))
+
+  const { error } = await db.from('website_settings').upsert(rows, { onConflict: 'key' })
+  if (error) return fail(res, error.message)
+  res.json({ ok: true })
+})
+
+/* -------------------------------- uploads ------------------------------- */
+
+router.post('/upload', upload.single('file'), async (req, res) => {
+  const file = req.file
+  if (!file) return fail(res, 'Choose a file to upload.')
+
+  const bucket = String(req.body?.bucket || 'audition-banners')
+  if (!isPublicBucket(bucket)) return fail(res, 'Unknown upload target.', 400)
+
+  const allowed = [...config.allowedImageMime, ...config.allowedDocMime]
+  if (!allowed.includes(file.mimetype)) {
+    return fail(res, 'Upload a JPG, PNG, WEBP or PDF file.', 415)
+  }
+
+  const ext = fileExtension(file.originalname, 'bin')
+  const path = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${ext}`
+
+  try {
+    const stored = await uploadFile({
+      bucket,
+      path,
+      buffer: file.buffer,
+      contentType: file.mimetype
+    })
+    res.status(201).json({ url: stored.url, path: stored.path, bucket })
   } catch (error) {
-    next(error)
+    fail(res, error.message || 'Upload failed.', 502)
   }
 })
 
-router.patch('/:resource/:id', async (req, res, next) => {
-  if (!requireWritable(res)) return
-  const resource = req.definition
+/* --------------------------------- users -------------------------------- */
+
+router.get('/users', async (req, res) => {
   const db = getAdminClient()
-  try {
-    const { data: existing, error: readError } = await db.from(resource.table).select('*').eq('id', req.params.id).maybeSingle()
-    if (readError) throw new Error(readError.message)
-    if (!existing) return res.status(404).json({ error: `${resource.label} not found` })
+  if (!db) return res.json({ users: [] })
 
-    const payload = normalizeDates(pickFields(resource, req.body))
-    if (resource.slugFrom && payload.slug) {
-      payload.slug = await uniqueSlug(db, resource.table, payload.slug, existing.id)
-    }
-    const errors = validate(resource, payload, { partial: true })
-    if (errors.length) return res.status(400).json({ error: errors.join(', ') })
-    const finalPayload = applyStatusRules(payload, existing)
-    if (resource.statusAware && !finalPayload.author_email) finalPayload.author_email = existing.author_email
+  const { data, error } = await db
+    .from('profiles')
+    .select('id,email,full_name,role,country,city,created_at')
+    .order('created_at', { ascending: false })
+    .limit(200)
 
-    const { data, error } = await db.from(resource.table).update(finalPayload).eq('id', existing.id).select().single()
-    if (error) throw new Error(error.message)
-
-    if (finalPayload.status === 'published' && existing.status !== 'published') {
-      await db.from('notifications').insert({
-        title: `${resource.label} published`,
-        body: `“${data.title || data.name}” is now live.`,
-        level: 'success'
-      })
-    }
-    await logActivity(req, `update-${req.params.resource}`, resource.table, existing.id, finalPayload)
-    invalidatePublicCache()
-    res.json({ item: data })
-  } catch (error) {
-    next(error)
-  }
-})
-
-router.delete('/:resource/:id', async (req, res, next) => {
-  if (!requireWritable(res)) return
-  const resource = req.definition
-  const db = getAdminClient()
-  try {
-    const { data: existing } = await db.from(resource.table).select('id,title,name').eq('id', req.params.id).maybeSingle()
-    if (!existing) return res.status(404).json({ error: `${resource.label} not found` })
-    const { error } = await db.from(resource.table).delete().eq('id', req.params.id)
-    if (error) throw new Error(error.message)
-    await logActivity(req, `delete-${req.params.resource}`, resource.table, existing.id, { title: existing.title || existing.name })
-    invalidatePublicCache()
-    res.json({ deleted: true })
-  } catch (error) {
-    next(error)
-  }
+  if (error) return res.json({ users: [], setupRequired: true })
+  res.json({ users: data || [] })
 })
 
 export default router

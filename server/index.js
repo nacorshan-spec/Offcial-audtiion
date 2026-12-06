@@ -1,92 +1,89 @@
 import express from 'express'
 import path from 'node:path'
-import fs from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { config, isConfigured, missingEnvironment } from './lib/config.js'
+import { config, isConfigured } from './lib/config.js'
 import { getAdminClient } from './lib/supabase.js'
-import { startScheduler } from './lib/schedule.js'
-import publicRoutes from './routes/public.js'
+import { ensureProfile, isAdminEmail, normalizeEmail } from './lib/auth.js'
+import authRoutes from './routes/auth.js'
+import catalogRoutes from './routes/catalog.js'
+import applicationRoutes from './routes/applications.js'
 import adminRoutes from './routes/admin.js'
-import setupRoutes from './routes/setup.js'
-import { ensureAdminAccount } from './lib/admin-account.js'
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url))
-const distDir = path.join(__dirname, '..', 'dist')
+const here = path.dirname(fileURLToPath(import.meta.url))
+const distDir = path.join(here, '..', 'dist')
 
 const app = express()
 app.disable('x-powered-by')
 app.set('trust proxy', true)
-app.use(express.json({ limit: '2mb' }))
 
-app.get('/api/ready', (req, res) => res.json({ ok: true }))
+app.use(express.json({ limit: '1mb' }))
+app.use(express.urlencoded({ extended: true }))
+
+app.use('/api', authRoutes)
+app.use('/api', catalogRoutes)
+app.use('/api', applicationRoutes)
 app.use('/api/admin', adminRoutes)
-app.use('/api', setupRoutes)
-app.use('/api', publicRoutes)
 
-// Static build output, then SPA fallback so /updates/... and /admin/... deep links work.
-if (fs.existsSync(distDir)) {
-  app.use(
-    express.static(distDir, {
-      index: false,
-      etag: true,
-      setHeaders: (res, filePath) => {
-        if (filePath.includes(`${path.sep}assets${path.sep}`)) {
-          res.setHeader('Cache-Control', 'public, max-age=31536000, immutable')
-        } else {
-          res.setHeader('Cache-Control', 'public, max-age=300')
-        }
+app.get('/api/health', (req, res) => {
+  res.json({ ok: true, configured: isConfigured(), brand: config.brand, time: new Date().toISOString() })
+})
+
+// Static build, then a client-side fallback so deep links never 404.
+app.use(
+  express.static(distDir, {
+    index: false,
+    setHeaders: (res, filePath) => {
+      if (/\.(js|css|woff2?|png|jpe?g|webp|svg)$/.test(filePath)) {
+        res.setHeader('Cache-Control', 'public, max-age=31536000, immutable')
       }
-    })
-  )
-  app.get(/^\/(?!api\/).*/, (req, res) => {
-    res.sendFile(path.join(distDir, 'index.html'), (error) => {
-      if (error) res.status(404).send('Not found')
-    })
+    }
   })
-} else {
-  app.get(/^\/(?!api\/).*/, (req, res) => {
-    res.status(503).type('text/plain').send('Client build missing. Run "npm run build" first.')
-  })
-}
+)
 
-app.use((req, res) => res.status(404).json({ error: 'Not found' }))
+app.get(/^\/(?!api\/).*/, (req, res, next) => {
+  res.sendFile(path.join(distDir, 'index.html'), (error) => {
+    if (error) next(error)
+  })
+})
 
 app.use((error, req, res, next) => {
-  console.error('[k]', req.method, req.originalUrl, error?.message)
   if (res.headersSent) return next(error)
-  const status = Number.isInteger(error?.status) ? error.status : 500
-  res.status(status).json({ error: error?.message || 'Unexpected server error', code: error?.code })
+  const status = error?.status || 500
+  res.status(status).json({
+    error: status >= 500 ? 'Something went wrong on our side. Please try again.' : error.message
+  })
 })
+
+/**
+ * Reconciles the administrator profile for yaizenowu@gmail.com when that auth
+ * user already exists (e.g. it was created before this schema was applied).
+ * Never creates an auth account and never grants admin to any other email.
+ */
+async function reconcileAdmin() {
+  const db = getAdminClient()
+  if (!db) return
+  try {
+    const { data, error } = await db.auth.admin.listUsers({ page: 1, perPage: 1000 })
+    if (error || !data?.users) return
+    const match = data.users.find((user) => normalizeEmail(user.email) === config.adminEmail)
+    if (!match) return
+    await ensureProfile({ id: match.id, email: normalizeEmail(match.email) })
+    console.log(`[auth] reconciled administrator profile for ${config.adminEmail}`)
+  } catch (error) {
+    console.warn('[auth] admin reconcile skipped:', error?.message || error)
+  }
+}
 
 const server = app.listen(config.port, '0.0.0.0', () => {
-  console.log(`K Entertainment platform listening on 0.0.0.0:${config.port}`)
-  console.log(`Supabase configured: ${isConfigured()}`)
+  console.log(`K-GLOBAL AUDITION listening on 0.0.0.0:${config.port}`)
   if (!isConfigured()) {
-    console.warn(`Missing environment: ${missingEnvironment().join(', ')}`)
+    console.warn('[config] Supabase credentials are incomplete — the site will show a setup notice.')
   }
+  reconcileAdmin()
 })
-
-startScheduler({
-  getDb: getAdminClient,
-  intervalMs: 60_000,
-  log: (message) => console.log(`[scheduler] ${message}`)
-})
-
-// Idempotent: creates the single authorized administrator account if it does not
-// exist yet and guarantees its admin role. Never creates a duplicate and never
-// sets or logs a password.
-if (isConfigured()) {
-  ensureAdminAccount()
-    .then((result) => {
-      if (result.error) console.warn(`[admin] ${result.error}`)
-      else
-        console.log(
-          `[admin] ${result.email} exists=${result.exists} created=${result.created} role=${result.profileRole}`
-        )
-    })
-    .catch((error) => console.warn(`[admin] ${error.message}`))
-}
 
 const shutdown = () => server.close(() => process.exit(0))
 process.on('SIGTERM', shutdown)
 process.on('SIGINT', shutdown)
+
+export { app, isAdminEmail }
