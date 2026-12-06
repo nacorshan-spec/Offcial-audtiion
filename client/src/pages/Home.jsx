@@ -233,7 +233,7 @@ export default function Home() {
             description="Choose the discipline that fits you best, then filter the directory to match."
           />
           <div className="categorygrid">
-            {(categories.length ? categories : Object.keys(categoryLabel('')).length ? [] : []).map(
+            {categories.map(
               (category, index) => (
                 <Link
                   key={category.value}
