@@ -1,5 +1,14 @@
+/**
+ * Authentication + authorization.
+ *
+ * The administrator identity is decided here, on the server, from the verified
+ * Supabase user email. The browser never supplies a role and cannot promote
+ * itself: RLS policies in supabase/audition_schema.sql enforce the same rule in
+ * Postgres, and a trigger blocks client-side role changes.
+ */
 import { config } from './config.js'
-import { getAdminClient } from './supabase.js'
+import { getAdminClient, getAnonClient } from './supabase.js'
+import { readTokens, setSession, sameOrigin } from './session.js'
 
 const tokenCache = new Map()
 const TOKEN_TTL_MS = 30_000
@@ -8,10 +17,11 @@ export function isAdminEmail(email) {
   return String(email || '').trim().toLowerCase() === config.adminEmail
 }
 
-/**
- * Verifies a Supabase access token server-side and returns the user.
- * The administrator identity is decided here — never in the browser.
- */
+export function normalizeEmail(email) {
+  return String(email || '').trim().toLowerCase()
+}
+
+/** Verifies a Supabase access token server-side and returns the user. */
 export async function verifyToken(token) {
   if (!token) return null
   const cached = tokenCache.get(token)
@@ -23,9 +33,9 @@ export async function verifyToken(token) {
   try {
     const { data, error } = await db.auth.getUser(token)
     if (error || !data?.user) return null
-    const user = { id: data.user.id, email: String(data.user.email || '').toLowerCase() }
+    const user = { id: data.user.id, email: normalizeEmail(data.user.email) }
     tokenCache.set(token, { user, expiresAt: Date.now() + TOKEN_TTL_MS })
-    if (tokenCache.size > 200) {
+    if (tokenCache.size > 300) {
       for (const [key, value] of tokenCache) {
         if (value.expiresAt <= Date.now()) tokenCache.delete(key)
       }
@@ -36,43 +46,133 @@ export async function verifyToken(token) {
   }
 }
 
-function bearer(req) {
-  const header = req.headers.authorization || ''
-  return header.startsWith('Bearer ') ? header.slice(7).trim() : ''
+/**
+ * Guarantees the profile row exists and that its role matches the server-side
+ * decision. An existing account is reconciled, never duplicated.
+ */
+export async function ensureProfile(user) {
+  const db = getAdminClient()
+  if (!db || !user?.id) return null
+  const role = isAdminEmail(user.email) ? 'admin' : 'applicant'
+
+  const { data: existing, error } = await db
+    .from('profiles')
+    .select('*')
+    .eq('id', user.id)
+    .maybeSingle()
+
+  if (error) return null
+
+  if (!existing) {
+    const { data } = await db
+      .from('profiles')
+      .upsert(
+        { id: user.id, email: normalizeEmail(user.email), role, full_name: '' },
+        { onConflict: 'id' }
+      )
+      .select()
+      .maybeSingle()
+    return data || { id: user.id, email: normalizeEmail(user.email), role }
+  }
+
+  if (existing.role !== role || existing.email !== normalizeEmail(user.email)) {
+    const { data } = await db
+      .from('profiles')
+      .update({ role, email: normalizeEmail(user.email) })
+      .eq('id', user.id)
+      .select()
+      .maybeSingle()
+    return data || { ...existing, role }
+  }
+
+  return existing
 }
 
-/** Express guard: only nacorshan@gmail.com may pass. */
-export async function requireAdmin(req, res, next) {
-  const user = await verifyToken(bearer(req))
-  if (!user) {
-    return res.status(401).json({ error: 'Sign in with the authorized administrator account.' })
+/**
+ * Resolves the request identity. Expired access tokens are transparently
+ * refreshed with the refresh cookie, so a returning visitor stays signed in.
+ */
+export async function resolveSession(req, res) {
+  const { accessToken, refreshToken } = readTokens(req)
+  let user = await verifyToken(accessToken)
+
+  if (!user && refreshToken) {
+    const anon = getAnonClient()
+    if (anon) {
+      try {
+        const { data } = await anon.auth.refreshSession({ refresh_token: refreshToken })
+        if (data?.session?.access_token && data?.user) {
+          user = { id: data.user.id, email: normalizeEmail(data.user.email) }
+          if (res) setSession(req, res, data.session)
+        }
+      } catch {
+        /* fall through to anonymous */
+      }
+    }
   }
-  if (!isAdminEmail(user.email)) {
-    return res.status(403).json({ error: 'This account is not authorized for administration.' })
+
+  if (!user) return { authenticated: false, user: null, profile: null, admin: false }
+
+  const profile = await ensureProfile(user)
+  return {
+    authenticated: true,
+    user,
+    profile,
+    admin: isAdminEmail(user.email)
   }
-  req.admin = user
+}
+
+function unauthorized(res) {
+  return res.status(401).json({ error: 'Please sign in to continue.', code: 'unauthenticated' })
+}
+
+/** Any signed-in user. */
+export async function requireUser(req, res, next) {
+  if (!sameOrigin(req)) {
+    return res.status(403).json({ error: 'Request origin not allowed.', code: 'bad_origin' })
+  }
+  const session = await resolveSession(req, res)
+  if (!session.authenticated) return unauthorized(res)
+  req.session = session
+  req.user = session.user
+  req.profile = session.profile
   next()
 }
 
-/** Soft check used by /api/admin/session so the UI can show the right state. */
-export async function readSession(req) {
-  const user = await verifyToken(bearer(req))
-  if (!user) return { authenticated: false, authorized: false, email: null }
-  return { authenticated: true, authorized: isAdminEmail(user.email), email: user.email }
+/** Only the single authorized administrator. */
+export async function requireAdmin(req, res, next) {
+  if (!sameOrigin(req)) {
+    return res.status(403).json({ error: 'Request origin not allowed.', code: 'bad_origin' })
+  }
+  const session = await resolveSession(req, res)
+  if (!session.authenticated) return unauthorized(res)
+  if (!session.admin) {
+    return res
+      .status(403)
+      .json({ error: 'This account is not authorized for administration.', code: 'forbidden' })
+  }
+  req.session = session
+  req.user = session.user
+  req.profile = session.profile
+  req.admin = session.user
+  next()
 }
 
-export async function logActivity(req, action, entityType, entityId, details = {}) {
-  const db = getAdminClient()
-  if (!db) return
-  try {
-    await db.from('activity_logs').insert({
-      actor_email: req?.admin?.email || config.adminEmail,
-      action,
-      entity_type: entityType || null,
-      entity_id: entityId ? String(entityId) : null,
-      details
-    })
-  } catch {
-    /* activity logging must never break a request */
+export function publicUser(session) {
+  if (!session?.authenticated) return null
+  const profile = session.profile || {}
+  return {
+    id: session.user.id,
+    email: session.user.email,
+    full_name: profile.full_name || '',
+    role: session.admin ? 'admin' : 'applicant',
+    phone: profile.phone || '',
+    country: profile.country || '',
+    city: profile.city || '',
+    date_of_birth: profile.date_of_birth || '',
+    nationality: profile.nationality || '',
+    gender: profile.gender || '',
+    avatar_url: profile.avatar_url || '',
+    bio: profile.bio || ''
   }
 }

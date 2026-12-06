@@ -65,6 +65,21 @@ export function readClient() {
   return getPublicClient() || getAdminClient()
 }
 
+/**
+ * Dedicated anon client for the password/OAuth sign-in calls the server makes on
+ * behalf of a visitor. Separate instance so a signed-in visitor's tokens are
+ * never mixed into another request's session.
+ */
+let anonAuthClient = null
+export function getAnonClient() {
+  const key = config.supabaseAnonKey
+  if (!config.supabaseUrl || !key) return null
+  if (!anonAuthClient) {
+    anonAuthClient = createClient(config.supabaseUrl, key, clientOptions())
+  }
+  return anonAuthClient
+}
+
 export function storageConfigured() {
   return Boolean(config.supabaseUrl && config.supabaseServiceKey)
 }
